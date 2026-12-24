@@ -165,11 +165,13 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         return await poll(call, receipt)
 
     async def poll(call, receipt):
+        nonlocal reconnect_by
         delay, progress = .1, None
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 await call('cancel', receipt)
             state = await call('status', receipt)
+            reconnect_by = None  # the owner answered: a later drop gets the whole grace again
             if state.get('progress_at') not in (None, progress):
                 # The owner's agent is still working: refresh OUR ledger row (the owner's stamp is
                 # fenced to the row's owner), once per owner stamp, so the stale-claim sweep measures
@@ -187,7 +189,10 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             await asyncio.sleep(delay)
             delay = min(delay * 2, 2.0)
 
+    reconnect_by = None
+
     async def remote():
+        nonlocal reconnect_by
         # A brief loopback/gateway blip after admission used to turn a healthy run into "Cron
         # execution unverified" plus a failure alert. Reconnect within a bounded grace
         # (``cron.observer_reconnect_grace_seconds``, default 600; 0 disables) before giving up.
@@ -196,7 +201,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         from hermes_cli.gateway_client import GatewayRPCError
         from cron.jobs import _cron_config_number
         grace = max(0.0, _cron_config_number('observer_reconnect_grace_seconds', 600, float))
-        deadline, pause, first = None, 2.0, True
+        pause, first = 2.0, True
         while True:
             try:
                 async with connect_gateway() as client:
@@ -227,8 +232,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                         or (cancel_event is not None and cancel_event.is_set())):
                     raise
                 now = time.monotonic()
-                deadline = now + grace if deadline is None else deadline
-                if now + pause > deadline:
+                if reconnect_by is None:
+                    reconnect_by, pause = now + grace, 2.0
+                if now + pause > reconnect_by:
                     raise
                 logging.getLogger(__name__).warning(
                     "Cron %s: gateway observer lost (%s); reconnecting in %.0fs", job['id'], exc, pause)

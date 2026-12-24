@@ -118,3 +118,38 @@ def test_definite_owner_refusal_is_not_retried(monkeypatch):
     with pytest.raises(CronExecutionUnknown):
         run_canonical_job({'id': 'job'}, execution_id='fire')
     assert seen == ['cron.submit', 'cron.status']
+
+
+@pytest.mark.parametrize('owner_answers', [True, False])
+def test_the_grace_restarts_once_the_owner_answers(monkeypatch, owner_answers):
+    """A long run may lose its connection more than once: the grace bounds one outage, not the run.
+    An owner that accepts the dial but never answers still runs out of grace."""
+    import time
+    from hermes_cli import gateway_client
+    from cron.scheduler_authority import run_canonical_job, CronExecutionUnknown
+    clock, calls = [0.0], []
+
+    class Peer:
+        polls = 0
+
+        async def rpc(self, method, **params):
+            calls.append(method)
+            if method != 'cron.status':
+                return {'status': 'started', 'session_id': 's', 'admission_id': 'a'}
+            self.polls += 1
+            if self.polls == 1 and owner_answers:
+                if calls.count('cron.recover') == 2:
+                    return {'status': 'terminal', 'result': [True, 'doc', 'answer', None]}
+                return {'status': 'started'}
+            clock[0] += 700  # past the default 600 s grace, so one deadline cannot cover both drops
+            raise gateway_client.GatewayClientError('Gateway disconnected')
+
+    _patch(monkeypatch, iter(Peer, None))
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    if owner_answers:
+        assert run_canonical_job({'id': 'job'}, execution_id='fire') == (True, 'doc', 'answer', None)
+    else:
+        with pytest.raises(CronExecutionUnknown):
+            run_canonical_job({'id': 'job'}, execution_id='fire')
+        assert clock[0] < 2000
+    assert calls.count('cron.submit') == 1
