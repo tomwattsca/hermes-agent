@@ -152,6 +152,18 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         await save()
         return await poll(call, receipt)
 
+    async def resume(call):
+        # After a transport drop, re-attach through ``recover`` (never a second ``submit``) and
+        # keep observing the SAME admission. Anything but a live/terminal admission keeps the
+        # fail-closed verdict.
+        state = await call('recover', params)
+        if state.get('status') not in {'queued', 'started', 'terminal'}:
+            raise CronExecutionUnknown(f"unknown_execution: recover returned {state.get('status')}")
+        receipt = {'session_id': state['session_id'], 'admission_id': state['admission_id']}
+        record['receipt'] = receipt
+        await save()
+        return await poll(call, receipt)
+
     async def poll(call, receipt):
         delay, progress = .1, None
         while True:
@@ -176,25 +188,53 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            async def call(op, data):
-                return await client.rpc('cron.' + op, **data)
-            if pregate is not None and not attempted and booked is None:
-                # Negotiated on the connection that will receive the submission: an owner that does
-                # not affirm it reads forwarded output would run the gates again, so it gets none.
-                # A fresh nonce in a marker beside this journal; an owner that echoes it reads this journal.
-                marker, nonce = journal.with_suffix('.pregate'), uuid.uuid4().hex
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(nonce, encoding='utf-8')
-                try:
-                    probe = await call('recover', params)
-                finally:
-                    marker.unlink(missing_ok=True)
-                if probe.get('status') == 'missing' and probe.get('consumes_prepared') == nonce:
-                    early = gate(await asyncio.to_thread(pregate))
-                    if early is not None:
-                        return tuple(early)
-            return await observe(call)
+        # A brief loopback/gateway blip after admission used to turn a healthy run into "Cron
+        # execution unverified" plus a failure alert. Reconnect within a bounded grace
+        # (``cron.observer_reconnect_grace_seconds``, default 600; 0 disables) before giving up.
+        import logging
+        import time
+        from hermes_cli.gateway_client import GatewayRPCError
+        from cron.jobs import _cron_config_number
+        grace = max(0.0, _cron_config_number('observer_reconnect_grace_seconds', 600, float))
+        deadline, pause, first = None, 2.0, True
+        while True:
+            try:
+                async with connect_gateway() as client:
+                    async def call(op, data):
+                        return await client.rpc('cron.' + op, **data)
+                    if pregate is not None and not attempted and booked is None:
+                        # Negotiated on the connection that will receive the submission: an owner that does
+                        # not affirm it reads forwarded output would run the gates again, so it gets none.
+                        # A fresh nonce in a marker beside this journal; an owner that echoes it reads this journal.
+                        marker, nonce = journal.with_suffix('.pregate'), uuid.uuid4().hex
+                        marker.parent.mkdir(parents=True, exist_ok=True)
+                        marker.write_text(nonce, encoding='utf-8')
+                        try:
+                            probe = await call('recover', params)
+                        finally:
+                            marker.unlink(missing_ok=True)
+                        if probe.get('status') == 'missing' and probe.get('consumes_prepared') == nonce:
+                            early = gate(await asyncio.to_thread(pregate))
+                            if early is not None:
+                                return tuple(early)
+                    return await (observe(call) if first else resume(call))
+            except (GatewayRPCError, CronExecutionUnknown):
+                raise
+            except Exception as exc:
+                # Only an admission the owner acknowledged (a durable receipt) is re-attached; a
+                # lost submit answer keeps upstream's fail-closed path unchanged.
+                if (not record.get('receipt')
+                        or (cancel_event is not None and cancel_event.is_set())):
+                    raise
+                now = time.monotonic()
+                deadline = now + grace if deadline is None else deadline
+                if now + pause > deadline:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Cron %s: gateway observer lost (%s); reconnecting in %.0fs", job['id'], exc, pause)
+                first = False
+                await asyncio.sleep(pause)
+                pause = min(pause * 2, 30.0)
 
     try:
         if owner is not None:
