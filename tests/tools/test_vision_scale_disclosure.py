@@ -276,6 +276,36 @@ class TestVisionAnalyzeScaleDisclosure:
         sent = Image.open(io.BytesIO(base64.b64decode(payload)))
         assert max(sent.size) <= 8000
 
+    @pytest.mark.parametrize("size", [(40, 9000), (9000, 40), (64, 9000), (500, 140000)])
+    @pytest.mark.asyncio
+    async def test_strip_the_halving_ladder_cannot_fit_still_lands_under_the_cap(self, tmp_path, size):
+        """Halving stalls on the 64px floor, or stretches a thinner strip (40x9000 -> 64x14400)."""
+        img_path = tmp_path / "strip.png"
+        Image.new("RGB", size, (17, 23, 29)).save(img_path, format="PNG")
+        llm = AsyncMock(return_value=_mock_llm_response())
+
+        with patch("tools.vision_tools.async_call_llm", new=llm):
+            result = json.loads(await vision_analyze_tool(str(img_path), "describe", "test/model"))
+
+        payload = llm.await_args.kwargs["messages"][0]["content"][1]["image_url"]["url"].split(",", 1)[1]
+        sent = Image.open(io.BytesIO(base64.b64decode(payload))).size
+        assert max(sent) <= 8000
+        assert f"downscaled from {size[0]}x{size[1]} to {sent[0]}x{sent[1]}" in result["scale_note"]
+
+    @pytest.mark.asyncio
+    async def test_rejected_pre_shrunk_image_is_not_uploaded_again(self, tmp_path):
+        """Pre-flight and retry run the same resize, so a second upload would be the same bytes."""
+        img_path = tmp_path / "tall_flat.png"
+        Image.new("RGB", (900, 9000), (17, 23, 29)).save(img_path, format="PNG")
+        llm = AsyncMock(side_effect=ValueError(
+            "invalid_request_error: At least one of the image dimensions exceed max allowed size: 4000 pixels"))
+
+        with patch("tools.vision_tools.async_call_llm", new=llm):
+            result = json.loads(await vision_analyze_tool(str(img_path), "describe", "test/model"))
+
+        assert result["success"] is False
+        assert llm.await_count == 1
+
     @pytest.mark.asyncio
     async def test_region_only_discloses_offset(self, tmp_path):
         img_path = tmp_path / "small_region.png"

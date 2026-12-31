@@ -393,6 +393,13 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
                 new_h = max(int(img.height * (64 / img.width)), 64)
             elif new_h == 64 and img.height > 0:
                 new_w = max(int(img.width * (64 / img.height)), 64)
+            long_edge = max(new_w, new_h)
+            if max_dimension is not None and long_edge > max_dimension and (
+                    attempt == 4 or long_edge >= max(prev_dims)):
+                # Halving can't reach the cap: the attempts ran out, or the 64px floor holds (or even
+                # stretches) a thin strip. The provider refuses an over-cap frame, so fit straight to it.
+                fit = max_dimension / max(prev_dims)
+                new_w, new_h = (max(int(d * fit), 1) for d in prev_dims)
             if (new_w, new_h) == prev_dims:
                 break
             img = img.resize((new_w, new_h), Image.LANCZOS)
@@ -823,18 +830,15 @@ async def vision_analyze_tool(
         try:
             response = await async_call_llm(**call_kwargs)
         except Exception as _api_err:
-            # A dimension rejection can arrive well under the byte target, so allow the retry
-            # on either signal rather than bytes alone.
-            _retryable = _is_image_size_error(_api_err) and (
-                len(image_data_url) > _RESIZE_TARGET_BYTES or _over_analyze_dims
-            )
-            if not _retryable:
+            # Pre-flight already fitted the pixel cap, so only bytes can still come down here. An image
+            # that was resized before the first upload would come back identical: don't send it twice.
+            if _scale_info or not (
+                    _is_image_size_error(_api_err) and len(image_data_url) > _RESIZE_TARGET_BYTES):
                 raise
             logger.info(
                 "API rejected image (%.1f MB, likely too large); auto-resizing to ~%.0f MB and retrying...",
                 len(image_data_url) / (1024 * 1024), _RESIZE_TARGET_BYTES / (1024 * 1024))
-            image_data_url = await _resize_prepared(
-                prepared, _scale_info, max_dimension=_ANALYZE_MAX_DIMENSION)
+            image_data_url = await _resize_prepared(prepared, _scale_info)
             messages[0]["content"][1]["image_url"]["url"] = image_data_url
             response = await async_call_llm(**call_kwargs)
         analysis = await _call_vision_llm(
